@@ -1,0 +1,119 @@
+-- Static LUT & Interleaved Buffer Bounds-Check Elimination + C `qoa.h` 32-Bit Malloc Overflow Witness
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.List use length
+from qoa_rattle_proofs.Specs use
+    QOA_MAX_CHANNELS, QOA_MAX_SAMPLES, QOA_QUANT_TAB, QOA_RECIPROCAL_TAB, QOA_SCALEFACTOR_TAB,
+    QOA_SLICES_PER_FRAME, qoa_encoded_size, qoa_frame_size
+from std.Path use refl, ◌≡◌
+
+-- ============================================================================
+-- 1. Lookup Table Length & Static Index Bounds Elimination (0 Runtime Checks!)
+-- ============================================================================
+
+pub lut_exact_lengths :
+    (length QOA_SCALEFACTOR_TAB ≡ 16)
+    × (length QOA_RECIPROCAL_TAB ≡ 16)
+    × (length QOA_QUANT_TAB ≡ 17)
+lut_exact_lengths = (refl, refl, refl)
+
+-- 1a. `scalefactor = (slice >> 60) & 0xF` (`% 16`) is ALWAYS `< 16`:
+pub slice_scalefactor_index_safe :
+    (slice : ℕ) → (slice / 1152921504606846976) % 16 < 16
+slice_scalefactor_index_safe slice = omega
+
+-- 1b. `quantized = (shifted >> 61) & 0x7` (`% 8`) is ALWAYS `< 8`:
+pub slice_quantized_index_safe :
+    (shifted : ℕ) → (shifted / 2305843009213693952) % 8 < 8
+slice_quantized_index_safe shifted = omega
+
+-- 1c. Rotating scale-factor search `(sfi + prev_sf) & 15` (`% 16`) is ALWAYS `< 16`:
+pub search_scalefactor_index_safe :
+    (sfi prev_sf : ℕ) → (sfi + prev_sf) % 16 < 16
+search_scalefactor_index_safe sfi prev_sf = omega
+
+-- 1d. Biased clamped residual `clamped + 8` (`clamped ∈ [-8, 8]`, so `0 ≤ idx ≤ 16`) is ALWAYS `< 17`:
+pub quant_tab_clamped_index_safe :
+    (idx : ℕ) → idx ≤ 16 → idx < length QOA_QUANT_TAB
+quant_tab_clamped_index_safe idx h = omega
+
+-- ============================================================================
+-- 2. QOA 16-Bit Frame Size Ceiling Theorem (Why QOA Caps Channels at 31 / 8!)
+-- ============================================================================
+-- Each QOA frame header stores `fsize` in a 16-bit unsigned integer (`< 65536`).
+-- For `1 ≤ channels ≤ 8` and `1 ≤ slices ≤ 256`, `qoa_frame_size ≤ 16,520 < 65,536`!
+pub qoa_frame_size_8ch_fits_u16 :
+    (channels slices : ℕ)
+    → 1 ≤ channels → channels ≤ QOA_MAX_CHANNELS
+    → 1 ≤ slices → slices ≤ QOA_SLICES_PER_FRAME
+    → (24 ≤ qoa_frame_size channels slices)
+      × (qoa_frame_size channels slices ≤ 16520)
+      × (qoa_frame_size channels slices < 65536)
+qoa_frame_size_8ch_fits_u16 channels slices hc1 hc2 hs1 hs2 = (grind, grind, grind)
+
+-- Specification design theorem: 31 channels (`63,992` bytes) is the exact mathematical maximum
+-- that fits inside a 16-bit `uint16_t fsize` (`< 65536`), whereas 32 channels (`66,056` bytes) overflows `u16`!
+pub qoa_spec_31_channel_u16_boundary_theorem :
+    (qoa_frame_size 31 256 < 65536) × (65536 ≤ qoa_frame_size 32 256)
+qoa_spec_31_channel_u16_boundary_theorem = (omega, omega)
+
+-- ============================================================================
+-- 3. C `qoa.h:496-503` 32-Bit `unsigned int` Heap-Allocation Overflow Witness
+-- ============================================================================
+-- In `phoboslab/qoa/qoa.h:496-503`:
+--   `unsigned int num_frames = (qoa->samples + QOA_FRAME_LEN - 1) / QOA_FRAME_LEN;`
+--   `unsigned int num_slices = (qoa->samples + QOA_SLICE_LEN - 1) / QOA_SLICE_LEN;`
+--   `unsigned int encoded_size = 8 + ...; QOA_MALLOC(encoded_size);`
+-- (a) When `qoa->samples = 4294967040` (`0xFFFF_FF00 < 2^32`), `(samples + 5119) % 2^32 ≡ 4863 < 5120`,
+--     so `num_frames` wraps to `0`!
+-- (b) Even without `samples + 5119` wrapping, at `samples = 1350000000` (`< 2^31`) and `channels = 8`,
+--     `qoa_encoded_size 1350000000 8 = 4,323,691,824 ≥ 2^32`, overflowing 32-bit `unsigned int` `encoded_size`
+--     to just `28,724,528` bytes (~150x smaller than required) -> massive heap buffer overwrite!
+pub c_qoa_encode_32bit_malloc_overflow_witness :
+    (4294967040 < 2 ^ 32)
+    × (((4294967040 + 5119) % 2 ^ 32) / 5120 ≡ 0)
+    × (1350000000 < 2 ^ 31)
+    × (2 ^ 32 ≤ qoa_encoded_size 1350000000 8)
+c_qoa_encode_32bit_malloc_overflow_witness = (omega, omega, omega, omega)
+
+-- ============================================================================
+-- 4. `qoa_rattle` 64-Bit Buffer Capacity & Interleaved PCM Indexing Safety
+-- ============================================================================
+
+-- Under `1 ≤ samples ≤ QOA_MAX_SAMPLES` (`400,000,000`) and `1 ≤ channels ≤ 8`:
+-- Both PCM byte size (`samples * channels * 2 ≤ 6.4 GB`) and `qoa_encoded_size` (`≤ 12.81 GB`)
+-- stay strictly below `2^34 < 2^64` (zero 64-bit `usize` overflow!):
+pub rattle_qoa_capacities_never_overflow_64bit :
+    (samples channels : ℕ)
+    → 1 ≤ samples → samples ≤ QOA_MAX_SAMPLES
+    → 1 ≤ channels → channels ≤ QOA_MAX_CHANNELS
+    → (samples * channels * 2 < 2 ^ 34)
+      × (qoa_encoded_size samples channels < 2 ^ 34)
+      × (qoa_encoded_size samples channels < 2 ^ 64)
+rattle_qoa_capacities_never_overflow_64bit samples channels hs1 hs2 hc1 hc2 =
+    (grind, grind, grind)
+
+-- Interleaved PCM read/write index `(base_sample + s_off + k) * ch + ch_idx` is strictly `< total_samples * ch`:
+-- Statically discharges EVERY `pcm.get_unchecked(idx)` and `out_pcm.get_unchecked_mut(idx)` in `encode` and `decode`!
+pub interleaved_pcm_sample_index_in_bounds :
+    (base_sample f_samples total_samples s_off k ch_idx ch : ℕ)
+    → base_sample + f_samples ≤ total_samples
+    → s_off + k < f_samples
+    → ch_idx < ch
+    → 1 ≤ ch
+    → (base_sample + s_off + k) * ch + ch_idx < total_samples * ch
+interleaved_pcm_sample_index_in_bounds base f_s tot s_off k ch_i ch hframe hslice hch hpos =
+    let sample_lt : base + s_off + k + 1 ≤ tot = omega in
+    let prod_le : (base + s_off + k + 1) * ch ≤ tot * ch = grind sample_lt in
+    omega prod_le
+
+-- Frame byte-stream read/write cursor safety: within a validated frame `[p .. p + f_size]`
+-- where `f_size ≡ 8 + 16 * ch + 8 * slices * ch` and `p + f_size ≤ total_bytes`,
+-- reading the 8-byte header, `ch` 16-byte LMS blocks, and `slices * ch` 8-byte slices
+-- lands at `p + f_size ≤ total_bytes` with every 8-byte access strictly in bounds!
+pub frame_byte_cursor_exact_partition :
+    (p ch slices total_bytes : ℕ)
+    → p + qoa_frame_size ch slices ≤ total_bytes
+    → (p + 8 + 16 * ch + 8 * slices * ch ≡ p + qoa_frame_size ch slices)
+      × (p + 8 + 16 * ch + 8 * slices * ch ≤ total_bytes)
+frame_byte_cursor_exact_partition p ch slices total_bytes hfit = (grind, grind)

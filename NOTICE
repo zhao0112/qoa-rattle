@@ -1,0 +1,13 @@
+Copyright 2026 zhao (zhao0112)
+
+Licensed under either of Apache License, Version 2.0 (LICENSE-APACHE) or
+MIT License (LICENSE-MIT) at your option.
+
+Acknowledgments:
+- The QOA ("Quite OK Audio") format and its lookup tables were designed by
+  Dominic Szablewski (https://github.com/phoboslab/qoa, MIT License).
+- phoboslab/qoa (MIT) and rafaelcaricio/qoaudio (MIT OR Apache-2.0) are used as
+  benchmark/differential-test baselines. They are NOT vendored in this
+  repository; scripts/fetch_upstream.sh downloads pinned commits into third_party/.
+- The AnTT proofs and the Rattle draft target Anthropic's Rattle language and
+  AnTT proof assistant (https://github.com/anthropics/rattle, Apache-2.0).

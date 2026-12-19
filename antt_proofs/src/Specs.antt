@@ -1,0 +1,310 @@
+-- Formal Executable Specification of QOA 1.0 ("Quite OK Audio") in AnTT
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+
+-- ============================================================================
+-- 1. QOA 1.0 Format Constants & Capacity Formulas
+-- ============================================================================
+
+abbrev pub QOA_MAGIC : ℕ
+QOA_MAGIC = 1903124838 -- 0x716F6166 ("qoaf")
+
+abbrev pub QOA_HEADER_SIZE : ℕ
+QOA_HEADER_SIZE = 8
+
+abbrev pub QOA_SLICE_LEN : ℕ
+QOA_SLICE_LEN = 20
+
+abbrev pub QOA_SLICES_PER_FRAME : ℕ
+QOA_SLICES_PER_FRAME = 256
+
+abbrev pub QOA_FRAME_LEN : ℕ
+QOA_FRAME_LEN = 5120 -- 256 * 20
+
+abbrev pub QOA_LMS_LEN : ℕ
+QOA_LMS_LEN = 4
+
+abbrev pub QOA_MAX_CHANNELS : ℕ
+QOA_MAX_CHANNELS = 8
+
+abbrev pub QOA_MAX_SAMPLERATE : ℕ
+QOA_MAX_SAMPLERATE = 16777215 -- 0x00FF_FFFF (24-bit unsigned max)
+
+abbrev pub QOA_MAX_SAMPLES : ℕ
+QOA_MAX_SAMPLES = 400000000
+
+abbrev pub qoa_frame_size : ℕ → ℕ → ℕ
+qoa_frame_size channels slices = 8 + 16 * channels + 8 * slices * channels
+
+abbrev pub qoa_encoded_size : ℕ → ℕ → ℕ
+qoa_encoded_size samples channels =
+    let num_frames = (samples + QOA_FRAME_LEN - 1) / QOA_FRAME_LEN in
+    let num_slices = (samples + QOA_SLICE_LEN - 1) / QOA_SLICE_LEN in
+    QOA_HEADER_SIZE + num_frames * 8 + num_frames * 16 * channels + num_slices * 8 * channels
+
+-- ============================================================================
+-- 2. QOA 1.0 Fixed-Point Quantization, Scale-Factor & Reciprocal Lookup Tables
+-- ============================================================================
+
+abbrev pub QOA_SCALEFACTOR_TAB : List ℕ
+QOA_SCALEFACTOR_TAB =
+    [ 1, 7, 21, 45, 84, 138, 211, 304, 421, 562, 731, 928, 1157, 1419, 1715, 2048 ]
+
+abbrev pub QOA_RECIPROCAL_TAB : List ℕ
+QOA_RECIPROCAL_TAB =
+    [ 65536, 9363, 3121, 1457, 781, 475, 311, 216, 156, 117, 90, 71, 57, 47, 39, 32 ]
+
+-- Maps biased clamped residual `clamped + 8` (`0..=16`, representing `-8..=8`) to 3-bit code `0..=7`:
+abbrev pub QOA_QUANT_TAB : List ℕ
+QOA_QUANT_TAB =
+    [ 7, 7, 7, 5, 5, 3, 3, 1, 0, 0, 2, 2, 4, 4, 6, 6, 6 ]
+
+-- Dequantized magnitudes `|dequant_tab[sf][qr]|` (even `qr` is positive `+mag`, odd `qr` is negative `-mag`):
+abbrev pub QOA_DEQUANT_MAG_ROW : ℕ → List ℕ
+QOA_DEQUANT_MAG_ROW sf =
+    get_or
+      [ [ 1, 1, 3, 3, 5, 5, 7, 7 ],
+        [ 5, 5, 18, 18, 32, 32, 49, 49 ],
+        [ 16, 16, 53, 53, 95, 95, 147, 147 ],
+        [ 34, 34, 113, 113, 203, 203, 315, 315 ],
+        [ 63, 63, 210, 210, 378, 378, 588, 588 ],
+        [ 104, 104, 345, 345, 621, 621, 966, 966 ],
+        [ 158, 158, 528, 528, 950, 950, 1477, 1477 ],
+        [ 228, 228, 760, 760, 1368, 1368, 2128, 2128 ],
+        [ 316, 316, 1053, 1053, 1895, 1895, 2947, 2947 ],
+        [ 422, 422, 1405, 1405, 2529, 2529, 3934, 3934 ],
+        [ 548, 548, 1828, 1828, 3290, 3290, 5117, 5117 ],
+        [ 696, 696, 2320, 2320, 4176, 4176, 6496, 6496 ],
+        [ 868, 868, 2893, 2893, 5207, 5207, 8099, 8099 ],
+        [ 1064, 1064, 3548, 3548, 6386, 6386, 9933, 9933 ],
+        [ 1286, 1286, 4288, 4288, 7718, 7718, 12005, 12005 ],
+        [ 1536, 1536, 5120, 5120, 9216, 9216, 14336, 14336 ] ]
+      sf
+      [ 0, 0, 0, 0, 0, 0, 0, 0 ]
+
+abbrev pub dequant_mag : ℕ → ℕ → ℕ
+dequant_mag sf qr = get_or (QOA_DEQUANT_MAG_ROW sf) qr 0
+
+abbrev pub dequant_is_neg : ℕ → Bool
+dequant_is_neg qr = eqb (qr % 2) 1
+
+-- ============================================================================
+-- 3. 64-Bit File Header, Frame Header & 20-Sample Slice Bit-Packing Specs
+-- ============================================================================
+
+pub record FileHeaderSpec : Type 0 where
+  pub magic : ℕ
+  pub samples : ℕ
+
+abbrev pub pack_file_header : FileHeaderSpec → ℕ
+pack_file_header h = h.magic * 4294967296 + h.samples
+
+abbrev pub unpack_file_header : ℕ → FileHeaderSpec
+unpack_file_header w = record {
+  magic = w / 4294967296;
+  samples = w % 4294967296;
+}
+
+pub record FrameHeaderSpec : Type 0 where
+  pub channels : ℕ
+  pub samplerate : ℕ
+  pub fsamples : ℕ
+  pub fsize : ℕ
+
+-- Layout: `[ channels : 8 | samplerate : 24 | fsamples : 16 | fsize : 16 ]`
+-- Note: `qoaudio` v1.0.0 uses bitwise OR `(channels << 56) | (samplerate << 32)` WITHOUT checking
+-- `samplerate < 2^24`, allowing `samplerate`'s top 8 bits to corrupt `channels`!
+abbrev pub pack_frame_header : FrameHeaderSpec → ℕ
+pack_frame_header h =
+    h.channels * 72057594037927936
+    + h.samplerate * 4294967296
+    + h.fsamples * 65536
+    + h.fsize
+
+abbrev pub unpack_frame_header : ℕ → FrameHeaderSpec
+unpack_frame_header w = record {
+  channels = (w / 72057594037927936) % 256;
+  samplerate = (w / 4294967296) % 16777216;
+  fsamples = (w / 65536) % 65536;
+  fsize = w % 65536;
+}
+
+-- 64-bit Slice Packing: `[ sf : 4 | qr0 : 3 | qr1 : 3 | ... | qr19 : 3 ]` (`4 + 20 * 3 = 64` bits!)
+abbrev pub pack_slice_residuals_acc : ℕ → List ℕ → ℕ
+pack_slice_residuals_acc acc [] = acc
+pack_slice_residuals_acc acc (q ∷ rest) = pack_slice_residuals_acc (acc * 8 + q) rest
+
+-- Packs `sf` (`< 16`) and a list of `k` (`k ≤ 20`) 3-bit quantized residuals, left-shifting
+-- partial slices by `(20 - k) * 3` bits (`* 8^(20 - k)`) per QOA 1.0 specification!
+abbrev pub pow8 : ℕ → ℕ
+pow8 zero = 1
+pow8 (suc k) = 8 * pow8 k
+
+abbrev pub pack_qoa_slice : ℕ → ℕ → List ℕ → ℕ
+pack_qoa_slice sf pad_count qrs =
+    (pack_slice_residuals_acc sf qrs) * pow8 pad_count
+
+abbrev pub unpack_slice_sf : ℕ → ℕ
+unpack_slice_sf w = (w / 1152921504606846976) % 16 -- `2^60 = 1152921504606846976`
+
+abbrev pub unpack_slice_qrs_loop : ℕ → ℕ → List ℕ
+unpack_slice_qrs_loop zero _ = []
+unpack_slice_qrs_loop (suc rem) shifted60 =
+    let q = (shifted60 / 144115188075855872) % 8 in -- `2^57 = 144115188075855872`
+    q ∷ unpack_slice_qrs_loop rem ((shifted60 % 144115188075855872) * 8)
+
+abbrev pub unpack_qoa_slice : ℕ → ℕ → (ℕ × List ℕ)
+unpack_qoa_slice count w =
+    let sf = unpack_slice_sf w in
+    let low60 = w % 1152921504606846976 in
+    (sf, unpack_slice_qrs_loop count low60)
+
+-- ============================================================================
+-- 4. Fixed-Point Reciprocal Division & Biased Signed Arithmetic (`BIAS = 2^32`)
+-- ============================================================================
+
+-- Verified 64-bit positive reciprocal division (`v > 0`):
+-- `n = (v * reciprocal + 32768) / 65536`, then round-away-from-zero adjustment `+ 1 - (if n > 0 then 1 else 0)`:
+abbrev pub qoa_div_pos : ℕ → ℕ → ℕ
+qoa_div_pos v reciprocal =
+    let n = (v * reciprocal + 32768) / 65536 in
+    cond (eqb v 0) 0 (cond (eqb n 0) 1 n)
+
+-- Biased signed integer representation (`BIAS = 2^20 = 1048576`) for executable LMS slice round-trip:
+abbrev pub BIAS : ℕ
+BIAS = 1048576
+
+abbrev pub s_zero : ℕ
+s_zero = BIAS
+
+abbrev pub s_from_pos : ℕ → ℕ
+s_from_pos x = BIAS + x
+
+abbrev pub s_from_neg : ℕ → ℕ
+s_from_neg x = BIAS - x
+
+abbrev pub s_add : ℕ → ℕ → ℕ
+s_add a b = (a + b) - BIAS
+
+abbrev pub s_sub : ℕ → ℕ → ℕ
+s_sub a b = (a + BIAS) - b
+
+-- Signed saturating clamp to 16-bit PCM `[-32768, 32767]` (`[BIAS - 32768, BIAS + 32767]`):
+abbrev pub clamp_s16_biased : ℕ → ℕ
+clamp_s16_biased v =
+    cond (ltb v (BIAS - 32768))
+      (BIAS - 32768)
+      (cond (ltb (BIAS + 32767) v) (BIAS + 32767) v)
+
+-- Arithmetic right shift (`>> k`, floor division toward -∞ matching two's-complement `>>`):
+abbrev pub s_ashr : ℕ → ℕ → ℕ
+s_ashr v div_pow2 =
+    cond (leb BIAS v)
+      (BIAS + ((v - BIAS) / div_pow2))
+      (let mag = BIAS - v in BIAS - ((mag + div_pow2 - 1) / div_pow2))
+
+abbrev pub s_mul : ℕ → ℕ → ℕ
+s_mul a b =
+    let a_pos = leb BIAS a in
+    let b_pos = leb BIAS b in
+    let ma = cond a_pos (a - BIAS) (BIAS - a) in
+    let mb = cond b_pos (b - BIAS) (BIAS - b) in
+    cond (eqb_b a_pos b_pos) (BIAS + ma * mb) (BIAS - ma * mb)
+  where
+    eqb_b : Bool → Bool → Bool
+    eqb_b true true = true
+    eqb_b false false = true
+    eqb_b _ _ = false
+
+pub record LmsStateSpec : Type 0 where
+  pub h0 : ℕ
+  pub h1 : ℕ
+  pub h2 : ℕ
+  pub h3 : ℕ
+  pub w0 : ℕ
+  pub w1 : ℕ
+  pub w2 : ℕ
+  pub w3 : ℕ
+
+abbrev pub init_lms_spec : LmsStateSpec
+init_lms_spec = record {
+  h0 = BIAS;
+  h1 = BIAS;
+  h2 = BIAS;
+  h3 = BIAS;
+  w0 = BIAS;
+  w1 = BIAS;
+  w2 = BIAS - 8192;  -- `-(1 << 13)`
+  w3 = BIAS + 16384; -- `+(1 << 14)`
+}
+
+abbrev pub lms_predict_spec : LmsStateSpec → ℕ
+lms_predict_spec st =
+    let sum01 = s_add (s_mul st.w0 st.h0) (s_mul st.w1 st.h1) in
+    let sum23 = s_add (s_mul st.w2 st.h2) (s_mul st.w3 st.h3) in
+    s_ashr (s_add sum01 sum23) 8192 -- `>> 13`
+
+abbrev pub lms_update_weight : ℕ → ℕ → ℕ → ℕ
+lms_update_weight w h delta =
+    cond (ltb h BIAS) (s_sub w delta) (s_add w delta)
+
+abbrev pub lms_update_spec : LmsStateSpec → ℕ → ℕ → LmsStateSpec
+lms_update_spec st recon dequant =
+    let delta = s_ashr dequant 16 in -- `residual >> 4`
+    record {
+      h0 = st.h1;
+      h1 = st.h2;
+      h2 = st.h3;
+      h3 = recon;
+      w0 = lms_update_weight st.w0 st.h0 delta;
+      w1 = lms_update_weight st.w1 st.h1 delta;
+      w2 = lms_update_weight st.w2 st.h2 delta;
+      w3 = lms_update_weight st.w3 st.h3 delta;
+    }
+
+abbrev pub dequant_biased : ℕ → ℕ → ℕ
+dequant_biased sf qr =
+    let mag = dequant_mag sf qr in
+    cond (dequant_is_neg qr) (BIAS - mag) (BIAS + mag)
+
+abbrev pub quantize_residual_biased : ℕ → ℕ → ℕ
+quantize_residual_biased sf res =
+    let recip = get_or QOA_RECIPROCAL_TAB sf 65536 in
+    let clamped_idx =
+        cond (eqb res BIAS)
+          8
+          (cond (leb BIAS res)
+            (let q = qoa_div_pos (res - BIAS) recip in
+             8 + cond (ltb 8 q) 8 q)
+            (let q = qoa_div_pos (BIAS - res) recip in
+             8 - cond (ltb 8 q) 8 q))
+    in
+    get_or QOA_QUANT_TAB clamped_idx 0
+
+-- Encodes a list of biased PCM samples at fixed scale factor `sf`, returning `(qrs, reconstructed_pcm, final_lms)`:
+abbrev pub encode_samples_with_sf : ℕ → LmsStateSpec → List ℕ → (List ℕ × List ℕ × LmsStateSpec)
+encode_samples_with_sf _ st [] = ([], [], st)
+encode_samples_with_sf sf st (s ∷ rest) =
+    let pred = lms_predict_spec st in
+    let res = s_sub s pred in
+    let qr = quantize_residual_biased sf res in
+    let dq = dequant_biased sf qr in
+    let recon = clamp_s16_biased (s_add pred dq) in
+    let st2 = lms_update_spec st recon dq in
+    let tail = encode_samples_with_sf sf st2 rest in
+    (qr ∷ tail.0, recon ∷ tail.1, tail.2)
+
+-- Decodes a list of 3-bit quantized residuals at scale factor `sf`, returning `(decoded_pcm, final_lms)`:
+abbrev pub decode_qrs_with_sf : ℕ → LmsStateSpec → List ℕ → (List ℕ × LmsStateSpec)
+decode_qrs_with_sf _ st [] = ([], st)
+decode_qrs_with_sf sf st (qr ∷ rest) =
+    let pred = lms_predict_spec st in
+    let dq = dequant_biased sf qr in
+    let recon = clamp_s16_biased (s_add pred dq) in
+    let st2 = lms_update_spec st recon dq in
+    let tail = decode_qrs_with_sf sf st2 rest in
+    (recon ∷ tail.0, tail.1)

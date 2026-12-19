@@ -1,0 +1,138 @@
+-- Fixed-Point DSP, Reciprocal Division, 4-Tap LMS Non-Overflow & C/Rust 32-Bit Sign-Flip Proofs
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, leb
+from native.List use get_or
+from qoa_rattle_proofs.Specs use
+    BIAS, QOA_RECIPROCAL_TAB, QOA_SCALEFACTOR_TAB, clamp_s16_biased, dequant_mag, qoa_div_pos
+from std.Bool use Bool, true, ◌&&◌
+from std.Path use refl, ◌≡◌
+
+-- ============================================================================
+-- 1. Exhaustive Verification of `QOA_RECIPROCAL_TAB[0..15]` Ceiling Formula
+-- ============================================================================
+-- Proves across ALL 16 scale factors `s ∈ 0..=15` that:
+--   `QOA_RECIPROCAL_TAB[s] ≡ (65536 + QOA_SCALEFACTOR_TAB[s] - 1) / QOA_SCALEFACTOR_TAB[s]`!
+abbrev check_reciprocal_upto : ℕ → Bool
+check_reciprocal_upto zero =
+    let sf = get_or QOA_SCALEFACTOR_TAB 0 1 in
+    eqb (get_or QOA_RECIPROCAL_TAB 0 0) ((65536 + sf - 1) / sf)
+check_reciprocal_upto (suc s) =
+    let sf = get_or QOA_SCALEFACTOR_TAB (suc s) 1 in
+    eqb (get_or QOA_RECIPROCAL_TAB (suc s) 0) ((65536 + sf - 1) / sf)
+    && check_reciprocal_upto s
+
+pub qoa_reciprocal_tab_all_16_exact_formula :
+    check_reciprocal_upto 15 ≡ true
+qoa_reciprocal_tab_all_16_exact_formula = refl
+
+-- ============================================================================
+-- 2. Exhaustive `QOA_DEQUANT_TAB[16][8]` Magnitude Bound (`≤ 14336 < 2^14`)
+-- ============================================================================
+abbrev check_dequant_row_bound : ℕ → ℕ → Bool
+check_dequant_row_bound sf zero = leb (dequant_mag sf 0) 14336
+check_dequant_row_bound sf (suc q) =
+    leb (dequant_mag sf (suc q)) 14336 && check_dequant_row_bound sf q
+
+abbrev check_dequant_all_128 : ℕ → Bool
+check_dequant_all_128 zero = check_dequant_row_bound 0 7
+check_dequant_all_128 (suc sf) =
+    check_dequant_row_bound (suc sf) 7 && check_dequant_all_128 sf
+
+-- Machine-checked over all `16 * 8 = 128` dequantization cells by normalization (`refl`)!
+pub qoa_dequant_all_128_bounded_by_14336 :
+    check_dequant_all_128 15 ≡ true
+qoa_dequant_all_128_bounded_by_14336 = refl
+
+-- ============================================================================
+-- 3. 4-Tap LMS Dot-Product: C `int` Signed Overflow UB Witness vs 64-Bit Proof
+-- ============================================================================
+
+-- Witness (`qoa.h:270` C Signed 32-Bit `int` Overflow UB):
+-- With legal `int16_t` frame header LMS state `w0 = -32768, h0 = -32768, w1 = -32768, h1 = -32768`,
+-- just the first TWO taps produce `32768 * 32768 + 32768 * 32768 = 2,147,483,648 = 2^31 > INT32_MAX (2^31 - 1)`!
+pub c_lms_predict_32bit_signed_overflow_ub_witness :
+    2 ^ 31 - 1 < 32768 * 32768 + 32768 * 32768
+c_lms_predict_32bit_signed_overflow_ub_witness = omega
+
+-- Witness (`qoa.h:432` `weights_penalty` 32-Bit `int` Overflow UB):
+-- When all 4 LMS weights reach magnitude `23171` (which fits easily in `i32` during adaptive tracking),
+-- `4 * 23171 * 23171 = 2,147,581,044 > INT32_MAX (2,147,483,647)`!
+pub c_lms_weights_penalty_32bit_overflow_witness :
+    2 ^ 31 - 1 < 4 * (23171 * 23171)
+c_lms_weights_penalty_32bit_overflow_witness = omega
+
+-- Rattle 64-Bit Widened 4-Tap LMS Non-Overflow Theorem:
+-- For ALL 16-bit histories (`|h_i| ≤ 32768`) and even 24-bit drifted weights (`|w_i| ≤ 16,777,216`),
+-- the 64-bit dot-product magnitude `≤ 4 * 2^24 * 2^15 = 2^41 < 2^63` (zero `i64` overflow!),
+-- AND after `>> 13` (`/ 8192`) fits strictly inside 32-bit signed `i32` (`< 2^31`)!
+pub rattle_lms_predict_64bit_no_overflow_and_fits_i32 :
+    (mw0 mw1 mw2 mw3 mh0 mh1 mh2 mh3 : ℕ)
+    → mw0 ≤ 16777216 → mw1 ≤ 16777216 → mw2 ≤ 16777216 → mw3 ≤ 16777216
+    → mh0 ≤ 32768 → mh1 ≤ 32768 → mh2 ≤ 32768 → mh3 ≤ 32768
+    → (mw0 * mh0 + mw1 * mh1 + mw2 * mh2 + mw3 * mh3 < 2 ^ 63)
+      × ((mw0 * mh0 + mw1 * mh1 + mw2 * mh2 + mw3 * mh3) / 8192 < 2 ^ 31 - 1)
+rattle_lms_predict_64bit_no_overflow_and_fits_i32
+    mw0 mw1 mw2 mw3 mh0 mh1 mh2 mh3 hw0 hw1 hw2 hw3 hh0 hh1 hh2 hh3 = (grind, grind)
+
+-- ============================================================================
+-- 4. `qoa_div` 32-Bit Sign-Flip Bug (C `qoa.h:296` & Rust `qoaudio:709`) vs 64-Bit Proof
+-- ============================================================================
+
+-- Witness: On a normal 16-bit PCM full-scale audio transient (`sample = +32767, predicted = -1`,
+-- so `residual = +32768`) at `scalefactor = 0` (`reciprocal = 65536`),
+-- C `qoa.h` (`v * 65536 + 32768` in 32-bit `int`) and Rust `qoaudio` (`v.wrapping_mul(65536).wrapping_add(32768)`)
+-- compute `2,147,516,416 ≥ 2^31`, which wraps to NEGATIVE `-2,147,450,880` (`>> 16 == -32768`),
+-- flipping a `+32768` positive audio transient into `-8` (`dequant = -7`, WRONG POLARITY)!
+pub c_and_rust_qoa_div_32bit_sign_flip_witness :
+    (32768 ≤ 32767 + 1)
+    × (2 ^ 31 ≤ ((32768 * 65536 + 32768) % 2 ^ 32))
+    × (((32768 * 65536 + 32768) % 2 ^ 32) / 65536 ≡ 32768) -- two's-complement `0xFFFF_8000 == -32768`!
+c_and_rust_qoa_div_32bit_sign_flip_witness = (omega, omega, omega)
+
+-- Verified 64-bit `qoa_div_pos` Non-Overflow & Strict Round-Away-From-Zero Positivity Theorem:
+-- For EVERY positive residual `1 ≤ v ≤ 2^30` and EVERY valid reciprocal `32 ≤ recip ≤ 65536`,
+-- (a) `v * recip + 32768 < 2^63` (zero `i64` signed overflow),
+-- (b) `1 ≤ qoa_div_pos v recip` (strictly positive — NEVER rounds to 0 and NEVER flips sign!).
+pub rattle_qoa_div_64bit_strictly_positive_and_no_overflow :
+    (v recip : ℕ)
+    → 1 ≤ v
+    → v ≤ 1073741824
+    → 32 ≤ recip
+    → recip ≤ 65536
+    → (v * recip + 32768 < 2 ^ 63) × (1 ≤ qoa_div_pos v recip)
+rattle_qoa_div_64bit_strictly_positive_and_no_overflow v recip hv1 hv2 hr1 hr2 = (grind, grind)
+
+-- Exact Mathematical Identity at `scalefactor = 0` (`scalefactor_val = 1`, `reciprocal = 65536`):
+-- For EVERY positive residual `1 ≤ v ≤ 1,000,000` (covering the entire 16-bit PCM range including `v = 32768..65535`!),
+-- `qoa_div_pos v 65536 ≡ v`!
+pub rattle_qoa_div_sf0_exact_division_by_one :
+    (v : ℕ) → 1 ≤ v → v ≤ 1000000 → qoa_div_pos v 65536 ≡ v
+rattle_qoa_div_sf0_exact_division_by_one v hv1 hv2 = grind
+
+-- Monotonicity of `qoa_div_pos`: larger residuals NEVER quantize to smaller scaled values!
+pub rattle_qoa_div_monotonic :
+    (v1 v2 recip : ℕ)
+    → v1 ≤ v2
+    → recip ≤ 65536
+    → qoa_div_pos v1 recip ≤ qoa_div_pos v2 recip
+rattle_qoa_div_monotonic v1 v2 recip hle hr =
+    let num_le : v1 * recip + 32768 ≤ v2 * recip + 32768 = grind in
+    let div_le : (v1 * recip + 32768) / 65536 ≤ (v2 * recip + 32768) / 65536 = omega num_le in
+    grind div_le
+
+-- ============================================================================
+-- 5. `clamp_s16` 16-Bit Signed PCM Saturation Range & Idempotence Theorems
+-- ============================================================================
+
+pub clamp_s16_always_in_i16_range :
+    (v : ℕ)
+    → (BIAS - 32768 ≤ clamp_s16_biased v) × (clamp_s16_biased v ≤ BIAS + 32767)
+clamp_s16_always_in_i16_range v = (grind, grind)
+
+pub clamp_s16_idempotent_on_valid_pcm :
+    (v : ℕ)
+    → BIAS - 32768 ≤ v
+    → v ≤ BIAS + 32767
+    → clamp_s16_biased v ≡ v
+clamp_s16_idempotent_on_valid_pcm v hlo hhi = grind

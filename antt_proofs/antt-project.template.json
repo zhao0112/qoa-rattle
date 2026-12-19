@@ -1,0 +1,8 @@
+{
+  "name": "qoa_rattle_proofs",
+  "mounts": {
+    "std": "__ANTT_DIR__/lib",
+    "native": "__ANTT_DIR__/lib/native"
+  },
+  "native-extensions": ["nat"]
+}

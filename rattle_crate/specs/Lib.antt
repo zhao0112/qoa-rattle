@@ -1,0 +1,24 @@
+-- Rattle Crate Specification Bridge (`specs/Lib.antt`) for `qoa_rattle`
+
+from RattleGenerated.Prelude use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+
+abbrev pub QOA_HEADER_SIZE : ℕ
+QOA_HEADER_SIZE = 8
+
+abbrev pub QOA_SLICE_LEN : ℕ
+QOA_SLICE_LEN = 20
+
+abbrev pub QOA_FRAME_LEN : ℕ
+QOA_FRAME_LEN = 5120
+
+abbrev pub QOA_LMS_LEN : ℕ
+QOA_LMS_LEN = 4
+
+abbrev pub qoa_encoded_size : ℕ → ℕ → ℕ
+qoa_encoded_size samples channels =
+    let num_frames = (samples + QOA_FRAME_LEN - 1) / QOA_FRAME_LEN in
+    let num_slices = (samples + QOA_SLICE_LEN - 1) / QOA_SLICE_LEN in
+    QOA_HEADER_SIZE
+    + num_frames * 8
+    + num_frames * (QOA_LMS_LEN * 4) * channels
+    + num_slices * 8 * channels

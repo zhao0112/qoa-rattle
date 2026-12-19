@@ -1,0 +1,6 @@
+/target
+/bench_eval/target
+/third_party/
+antt_proofs/antt-project.json
+.antt-cache/
+.DS_Store

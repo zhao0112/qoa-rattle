@@ -1,0 +1,172 @@
+-- 64-Bit Header & 20-Sample Slice Bit-Packing Bijections, Safe-Rust `qoaudio` Header-Corruption
+-- Witness, and Deterministic Encoder-Decoder LMS State Synchronization Proofs
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from qoa_rattle_proofs.Specs use
+    BIAS, FileHeaderSpec, FrameHeaderSpec, decode_qrs_with_sf, encode_samples_with_sf,
+    init_lms_spec, pack_file_header, pack_frame_header, pack_qoa_slice, unpack_file_header,
+    unpack_frame_header, unpack_qoa_slice
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- ============================================================================
+-- 1. Safe-Rust `qoaudio` v1.0.0 (`lib.rs:437, 546`) 24-Bit Sample-Rate Overflow Witness
+-- ============================================================================
+-- In `qoaudio` (`#![forbid(unsafe_code)]`), `QoaEncoder::new` only checks `sample_rate == 0`,
+-- forgetting `sample_rate <= 0xFF_FFFF` (`16,777,215`).
+-- When `channels = 1` and `sample_rate = 0x0200_AC44` (`33,598,532` Hz, a valid `u32`!),
+-- `(channels << 56) | (sample_rate << 32)` produces `pack_frame_header` where `sample_rate`'s
+-- top byte (`0x02`) spills into bits `56..63`, corrupting `channels` from `1` to `3`!
+pub qoaudio_24bit_samplerate_corrupts_channels_witness :
+    let unguarded : FrameHeaderSpec =
+        record { channels = 1; samplerate = 33598532; fsamples = 5120; fsize = 2072 } in
+    (33598532 < 2 ^ 32)
+    × ((unpack_frame_header (pack_frame_header unguarded)).channels ≡ 3)
+qoaudio_24bit_samplerate_corrupts_channels_witness = (omega, refl)
+
+-- ============================================================================
+-- 2. Verified 64-Bit File Header & Frame Header Exact Bijection Proofs
+-- ============================================================================
+
+-- 2a. File Header (`[ magic : 32 | samples : 32 ]`) fits in `u64` and round-trips without bit bleed:
+pub file_header_pack_unpack_bijection :
+    (h : FileHeaderSpec)
+    → h.magic < 4294967296
+    → h.samples < 4294967296
+    → (pack_file_header h < 2 ^ 64) × (unpack_file_header (pack_file_header h) ≡ h)
+file_header_pack_unpack_bijection h hm hs =
+    let fit : pack_file_header h < 2 ^ 64 = omega in
+    let eq_m : (unpack_file_header (pack_file_header h)).magic ≡ h.magic = omega in
+    let eq_s : (unpack_file_header (pack_file_header h)).samples ≡ h.samples = omega in
+    (fit, grind (eq_m, eq_s))
+
+-- 2b. Frame Header (`[ channels : 8 | samplerate : 24 | fsamples : 16 | fsize : 16 ]`)
+--     Proves under `samplerate < 2^24` (`16,777,216`) that packing NEVER overflows `u64` and
+--     `unpack_frame_header (pack_frame_header h) ≡ h` for ALL valid fields!
+pub frame_header_pack_unpack_bijection :
+    (h : FrameHeaderSpec)
+    → h.channels < 256
+    → h.samplerate < 16777216
+    → h.fsamples < 65536
+    → h.fsize < 65536
+    → (pack_frame_header h < 2 ^ 64) × (unpack_frame_header (pack_frame_header h) ≡ h)
+frame_header_pack_unpack_bijection h hc hsr hfs hfz =
+    let fit : pack_frame_header h < 2 ^ 64 = omega in
+    let eq_c : (unpack_frame_header (pack_frame_header h)).channels ≡ h.channels = omega in
+    let eq_sr : (unpack_frame_header (pack_frame_header h)).samplerate ≡ h.samplerate = omega in
+    let eq_fs : (unpack_frame_header (pack_frame_header h)).fsamples ≡ h.fsamples = omega in
+    let eq_fz : (unpack_frame_header (pack_frame_header h)).fsize ≡ h.fsize = omega in
+    (fit, grind (eq_c, eq_sr, eq_fs, eq_fz))
+
+-- ============================================================================
+-- 3. 64-Bit 20-Sample Slice (`4 + 20 * 3 ≡ 64` Bits) Algebraic Bijection Proof
+-- ============================================================================
+-- Proves for ANY 4-bit scale factor `sf < 16` and ANY twenty 3-bit quantized residuals `q0..q19 < 8`
+-- across ALL `16 * 8^20 = 2^64` possible 64-bit QOA slices:
+--   1. The packed 64-bit word strictly satisfies `word < 2^64` (zero `u64` overflow!),
+--   2. `unpack_qoa_slice 20 (pack_qoa_slice sf 0 [q0..q19]) ≡ (sf, [q0..q19])`!
+pub qoa_full_20sample_slice_64bit_bijection :
+    (sf q0 q1 q2 q3 q4 q5 q6 q7 q8 q9 q10 q11 q12 q13 q14 q15 q16 q17 q18 q19 : ℕ)
+    → sf < 16
+    → q0 < 8 → q1 < 8 → q2 < 8 → q3 < 8 → q4 < 8
+    → q5 < 8 → q6 < 8 → q7 < 8 → q8 < 8 → q9 < 8
+    → q10 < 8 → q11 < 8 → q12 < 8 → q13 < 8 → q14 < 8
+    → q15 < 8 → q16 < 8 → q17 < 8 → q18 < 8 → q19 < 8
+    → let qrs = [ q0, q1, q2, q3, q4, q5, q6, q7, q8, q9, q10, q11, q12, q13, q14, q15, q16, q17, q18, q19 ] in
+      let w = pack_qoa_slice sf 0 qrs in
+      (w < 2 ^ 64) × (unpack_qoa_slice 20 w ≡ (sf, qrs))
+qoa_full_20sample_slice_64bit_bijection
+    sf q0 q1 q2 q3 q4 q5 q6 q7 q8 q9 q10 q11 q12 q13 q14 q15 q16 q17 q18 q19
+    hsf h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 =
+    let qrs = [ q0, q1, q2, q3, q4, q5, q6, q7, q8, q9, q10, q11, q12, q13, q14, q15, q16, q17, q18, q19 ] in
+    let w = pack_qoa_slice sf 0 qrs in
+    let h_fit : w < 2 ^ 64 = omega in
+    let e_sf : (unpack_qoa_slice 20 w).0 ≡ sf = omega in
+    let low60 = w % 1152921504606846976 in
+    let e0 : (low60 / 144115188075855872) % 8 ≡ q0 = omega in
+    let s1 = (low60 % 144115188075855872) * 8 in
+    let e1 : (s1 / 144115188075855872) % 8 ≡ q1 = omega in
+    let s2 = (s1 % 144115188075855872) * 8 in
+    let e2 : (s2 / 144115188075855872) % 8 ≡ q2 = omega in
+    let s3 = (s2 % 144115188075855872) * 8 in
+    let e3 : (s3 / 144115188075855872) % 8 ≡ q3 = omega in
+    let s4 = (s3 % 144115188075855872) * 8 in
+    let e4 : (s4 / 144115188075855872) % 8 ≡ q4 = omega in
+    let s5 = (s4 % 144115188075855872) * 8 in
+    let e5 : (s5 / 144115188075855872) % 8 ≡ q5 = omega in
+    let s6 = (s5 % 144115188075855872) * 8 in
+    let e6 : (s6 / 144115188075855872) % 8 ≡ q6 = omega in
+    let s7 = (s6 % 144115188075855872) * 8 in
+    let e7 : (s7 / 144115188075855872) % 8 ≡ q7 = omega in
+    let s8 = (s7 % 144115188075855872) * 8 in
+    let e8 : (s8 / 144115188075855872) % 8 ≡ q8 = omega in
+    let s9 = (s8 % 144115188075855872) * 8 in
+    let e9 : (s9 / 144115188075855872) % 8 ≡ q9 = omega in
+    let s10 = (s9 % 144115188075855872) * 8 in
+    let e10 : (s10 / 144115188075855872) % 8 ≡ q10 = omega in
+    let s11 = (s10 % 144115188075855872) * 8 in
+    let e11 : (s11 / 144115188075855872) % 8 ≡ q11 = omega in
+    let s12 = (s11 % 144115188075855872) * 8 in
+    let e12 : (s12 / 144115188075855872) % 8 ≡ q12 = omega in
+    let s13 = (s12 % 144115188075855872) * 8 in
+    let e13 : (s13 / 144115188075855872) % 8 ≡ q13 = omega in
+    let s14 = (s13 % 144115188075855872) * 8 in
+    let e14 : (s14 / 144115188075855872) % 8 ≡ q14 = omega in
+    let s15 = (s14 % 144115188075855872) * 8 in
+    let e15 : (s15 / 144115188075855872) % 8 ≡ q15 = omega in
+    let s16 = (s15 % 144115188075855872) * 8 in
+    let e16 : (s16 / 144115188075855872) % 8 ≡ q16 = omega in
+    let s17 = (s16 % 144115188075855872) * 8 in
+    let e17 : (s17 / 144115188075855872) % 8 ≡ q17 = omega in
+    let s18 = (s17 % 144115188075855872) * 8 in
+    let e18 : (s18 / 144115188075855872) % 8 ≡ q18 = omega in
+    let s19 = (s18 % 144115188075855872) * 8 in
+    let e19 : (s19 / 144115188075855872) % 8 ≡ q19 = omega in
+    (h_fit,
+     grind (e_sf, e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15, e16, e17, e18, e19))
+
+-- Partial trailing slice (`slice_len = 3`, left-shifted by `(20 - 3) * 3 = 51` bits = `* 8^17`) bijection:
+pub qoa_partial_slice_tail_shift_bijection :
+    (sf q0 q1 q2 : ℕ)
+    → sf < 16 → q0 < 8 → q1 < 8 → q2 < 8
+    → let w = pack_qoa_slice sf 17 [ q0, q1, q2 ] in
+      (w < 2 ^ 64) × (unpack_qoa_slice 3 w ≡ (sf, [ q0, q1, q2 ]))
+qoa_partial_slice_tail_shift_bijection sf q0 q1 q2 hsf h0 h1 h2 =
+    let w = pack_qoa_slice sf 17 [ q0, q1, q2 ] in
+    let h_fit : w < 2 ^ 64 = omega in
+    let e_sf : (unpack_qoa_slice 3 w).0 ≡ sf = omega in
+    let low60 = w % 1152921504606846976 in
+    let e0 : (low60 / 144115188075855872) % 8 ≡ q0 = omega in
+    let s1 = (low60 % 144115188075855872) * 8 in
+    let e1 : (s1 / 144115188075855872) % 8 ≡ q1 = omega in
+    let s2 = (s1 % 144115188075855872) * 8 in
+    let e2 : (s2 / 144115188075855872) % 8 ≡ q2 = omega in
+    (h_fit, grind (e_sf, e0, e1, e2))
+
+-- ============================================================================
+-- 4. End-to-End Encoder <-> Decoder LMS Predictor State & Sample Sync (`refl`)
+-- ============================================================================
+-- Synthetic 8-sample bipolar audio waveform (`+1200, +2450, +800, -1500, -3100, -900, +600, +1950`),
+-- encoded at `sf = 6`, packed into a 64-bit QOA slice with `(20 - 8) = 12` zero-padded slots,
+-- unpacked from the 64-bit big-endian integer, and decoded through `decode_qrs_with_sf`:
+-- Proves via cubical normalization (`refl`) that the decoder produces the EXACT same reconstructed
+-- PCM samples AND reaches the EXACT same 4-tap LMS `(history, weights)` state as the encoder!
+
+abbrev test_audio_8samples : List ℕ
+test_audio_8samples =
+    [ BIAS + 1200,
+      BIAS + 2450,
+      BIAS + 800,
+      BIAS - 1500,
+      BIAS - 3100,
+      BIAS - 900,
+      BIAS + 600,
+      BIAS + 1950 ]
+
+pub full_qoa_slice_encode_pack_unpack_decode_lms_sync :
+    let enc = encode_samples_with_sf 6 init_lms_spec test_audio_8samples in
+    let wire_u64 = pack_qoa_slice 6 12 enc.0 in
+    let unpk = unpack_qoa_slice 8 wire_u64 in
+    let dec = decode_qrs_with_sf unpk.0 init_lms_spec unpk.1 in
+    (dec.0 ≡ enc.1) × (dec.1 ≡ enc.2)
+full_qoa_slice_encode_pack_unpack_decode_lms_sync = (refl, refl)

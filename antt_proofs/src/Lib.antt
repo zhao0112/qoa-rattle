@@ -1,0 +1,9 @@
+-- Complete Formal Specification & Machine-Checked Verification Suite for QOA 1.0 (`qoa_rattle`)
+-- Covers QOA 1.0 wire format, 64-bit slice & header bit-packing bijections, 4-tap Sign-Sign LMS
+-- fixed-point DSP non-overflow, reciprocal-division round-away-from-zero soundness, static LUT &
+-- buffer bounds elimination, and formal witnesses of upstream C (`qoa.h`) and Safe Rust (`qoaudio`) bugs.
+
+pub mod Specs
+pub mod DspProofs
+pub mod BitpackProofs
+pub mod SafetyProofs

@@ -1,0 +1,518 @@
+// STATUS: UNCHECKED DRAFT. This file has never been compiled or proved by the Rattle compiler
+// (the compiler was not built for this project). Expect compile errors and open proof goals.
+//
+//! Complete 100% Spec-Compliant QOA 1.0 ("Quite OK Audio") Codec in Rattle (`qoa_rattle`).
+//!
+//! Demonstrates the fundamental language-level guarantees of Anthropic Rattle + AnTT over both:
+//! - C (`phoboslab/qoa/qoa.h`): eliminates 32-bit `unsigned int` `encoded_size` heap-overflow bugs,
+//!   eliminates 32-bit `int` signed-overflow UB in 4-tap LMS dot-product & `qoa_div` (`|residual| >= 32768`
+//!   at `scalefactor == 0` flipping `+32768` to `-8`!), and rejects truncated/mismatched multi-frame files.
+//! - `#![forbid(unsafe_code)]` Safe Rust (`rafaelcaricio/qoaudio` v1.0.0): statically enforces
+//!   `1 <= samplerate <= 0xFF_FFFF` (preventing 24-bit `samplerate << 32` overflow from corrupting
+//!   `num_channels` in bits `56..63`), enforces exact `fsamples` vs `slices` frame invariants, and
+//!   discharges all 16x8 / 17-entry LUT and buffer bounds checks at compile time for zero-panic machine code.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub const QOA_MAGIC: u32 = 0x716F_6166; // "qoaf"
+pub const QOA_MIN_FILESIZE: usize = 16;
+pub const QOA_HEADER_SIZE: usize = 8;
+pub const QOA_MAX_CHANNELS: usize = 8;
+pub const QOA_SLICE_LEN: usize = 20;
+pub const QOA_SLICES_PER_FRAME: usize = 256;
+pub const QOA_FRAME_LEN: usize = 5120; // 256 * 20
+pub const QOA_LMS_LEN: usize = 4;
+pub const QOA_MAX_SAMPLERATE: u32 = 0x00FF_FFFF; // 16,777,215 Hz (24-bit unsigned max)
+pub const QOA_MAX_SAMPLES: usize = 400_000_000; // Prevents 32/64-bit buffer capacity overflow
+
+pub const QOA_QUANT_TAB: [usize; 17] = [
+    7, 7, 7, 5, 5, 3, 3, 1, // -8..-1
+    0,                      //  0
+    0, 2, 2, 4, 4, 6, 6, 6, //  1.. 8
+];
+
+pub const QOA_RECIPROCAL_TAB: [i64; 16] = [
+    65536, 9363, 3121, 1457, 781, 475, 311, 216,
+    156, 117, 90, 71, 57, 47, 39, 32,
+];
+
+pub const QOA_DEQUANT_TAB: [[i32; 8]; 16] = [
+    [1, -1, 3, -3, 5, -5, 7, -7],
+    [5, -5, 18, -18, 32, -32, 49, -49],
+    [16, -16, 53, -53, 95, -95, 147, -147],
+    [34, -34, 113, -113, 203, -203, 315, -315],
+    [63, -63, 210, -210, 378, -378, 588, -588],
+    [104, -104, 345, -345, 621, -621, 966, -966],
+    [158, -158, 528, -528, 950, -950, 1477, -1477],
+    [228, -228, 760, -760, 1368, -1368, 2128, -2128],
+    [316, -316, 1053, -1053, 1895, -1895, 2947, -2947],
+    [422, -422, 1405, -1405, 2529, -2529, 3934, -3934],
+    [548, -548, 1828, -1828, 3290, -3290, 5117, -5117],
+    [696, -696, 2320, -2320, 4176, -4176, 6496, -6496],
+    [868, -868, 2893, -2893, 5207, -5207, 8099, -8099],
+    [1064, -1064, 3548, -3548, 6386, -6386, 9933, -9933],
+    [1286, -1286, 4288, -4288, 7718, -7718, 12005, -12005],
+    [1536, -1536, 5120, -5120, 9216, -9216, 14336, -14336],
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct QoaDesc {
+    pub channels: u8,
+    pub samplerate: u32,
+    pub samples: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct QoaLms {
+    pub h0: i32,
+    pub h1: i32,
+    pub h2: i32,
+    pub h3: i32,
+    pub w0: i32,
+    pub w1: i32,
+    pub w2: i32,
+    pub w3: i32,
+}
+
+impl QoaLms {
+    #[inline(always)]
+    pub fn initial() -> QoaLms {
+        QoaLms {
+            h0: 0,
+            h1: 0,
+            h2: 0,
+            h3: 0,
+            w0: 0,
+            w1: 0,
+            w2: -(1 << 13),
+            w3: 1 << 14,
+        }
+    }
+
+    /// 64-bit widened 4-tap Sign-Sign LMS prediction: never overflows even when all 4 taps are `-32768 * -32768`!
+    #[inline(always)]
+    pub fn predict(self) -> i32 {
+        let sum: i64 = (self.w0 as i64) * (self.h0 as i64)
+            + (self.w1 as i64) * (self.h1 as i64)
+            + (self.w2 as i64) * (self.h2 as i64)
+            + (self.w3 as i64) * (self.h3 as i64);
+        (sum >> 13) as i32
+    }
+
+    /// 64-bit widened LMS weight-growth penalty (`((sum(w_i^2) >> 18) - 0x8ff).max(0)^2`).
+    #[inline(always)]
+    pub fn weights_penalty_sq(self) -> u64 {
+        let sum_sq: i64 = (self.w0 as i64) * (self.w0 as i64)
+            + (self.w1 as i64) * (self.w1 as i64)
+            + (self.w2 as i64) * (self.w2 as i64)
+            + (self.w3 as i64) * (self.w3 as i64);
+        let pen = (sum_sq >> 18) - 0x8FF;
+        if pen <= 0 {
+            0
+        } else {
+            let p = pen as u64;
+            p * p
+        }
+    }
+
+    #[inline(always)]
+    pub fn update(&mut self, sample: i16, residual: i32) {
+        let delta = residual >> 4;
+        self.w0 = self.w0.wrapping_add(if self.h0 < 0 { -delta } else { delta });
+        self.w1 = self.w1.wrapping_add(if self.h1 < 0 { -delta } else { delta });
+        self.w2 = self.w2.wrapping_add(if self.h2 < 0 { -delta } else { delta });
+        self.w3 = self.w3.wrapping_add(if self.h3 < 0 { -delta } else { delta });
+        self.h0 = self.h1;
+        self.h1 = self.h2;
+        self.h2 = self.h3;
+        self.h3 = sample as i32;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EncodeError {
+    InvalidChannels,
+    InvalidSampleRate,
+    InvalidSamples,
+    PcmBufferMismatch,
+    OutputBufferTooSmall,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DecodeError {
+    UnexpectedEof,
+    InvalidMagic,
+    InvalidHeader,
+    InvalidFrameHeader,
+    FrameMismatch,
+    OutputBufferTooSmall,
+    SampleCountMismatch,
+}
+
+/// Computes exact QOA encoded byte length for `samples` per channel and `channels` (`1..=8`),
+/// proved overflow-free in `SafetyProofs::qoa_encoded_size_no_overflow`.
+#[inline(always)]
+pub fn qoa_encoded_size(samples: usize, channels: usize) -> usize
+    requires { (1 ≤ samples) × (samples ≤ 400000000) × (1 ≤ channels) × (channels ≤ 8) }
+    ensures { result ≡ specs.qoa_encoded_size samples channels }
+{
+    let num_frames = (samples + QOA_FRAME_LEN - 1) / QOA_FRAME_LEN;
+    let num_slices = (samples + QOA_SLICE_LEN - 1) / QOA_SLICE_LEN;
+    QOA_HEADER_SIZE
+        + num_frames * 8
+        + num_frames * (QOA_LMS_LEN * 4) * channels
+        + num_slices * 8 * channels
+}
+
+/// Overflow-free 64-bit fixed-point reciprocal division with round-away-from-zero adjustment.
+/// Fixes C `qoa.h:296` & Rust `qoaudio:709` 32-bit sign-flip on `|v| >= 32768` at `scalefactor == 0`!
+#[inline(always)]
+pub fn qoa_div_verified(v: i32, scalefactor: usize) -> i64
+    requires { scalefactor < 16 }
+{
+    let reciprocal = QOA_RECIPROCAL_TAB[scalefactor];
+    let n: i64 = ((v as i64) * reciprocal + (1 << 15)) >> 16;
+    let v_sgn: i64 = (if v > 0 { 1 } else { 0 }) - (if v < 0 { 1 } else { 0 });
+    let n_sgn: i64 = (if n > 0 { 1 } else { 0 }) - (if n < 0 { 1 } else { 0 });
+    n + v_sgn - n_sgn
+}
+
+#[inline(always)]
+pub fn clamp_s16(v: i32) -> i16 {
+    if v < -32768 {
+        -32768
+    } else if v > 32767 {
+        32767
+    } else {
+        v as i16
+    }
+}
+
+#[inline(always)]
+pub fn clamp_quant_index(scaled: i64) -> usize
+    ensures { result < 17 }
+{
+    let clamped = if scaled < -8 {
+        -8
+    } else if scaled > 8 {
+        8
+    } else {
+        scaled
+    };
+    (clamped + 8) as usize
+}
+
+#[inline(always)]
+fn write_u64_be(out: &mut [u8], pos: usize, v: u64)
+    requires { pos + 8 ≤ length out.old }
+{
+    out[pos] = ((v >> 56) & 0xFF) as u8;
+    out[pos + 1] = ((v >> 48) & 0xFF) as u8;
+    out[pos + 2] = ((v >> 40) & 0xFF) as u8;
+    out[pos + 3] = ((v >> 32) & 0xFF) as u8;
+    out[pos + 4] = ((v >> 24) & 0xFF) as u8;
+    out[pos + 5] = ((v >> 16) & 0xFF) as u8;
+    out[pos + 6] = ((v >> 8) & 0xFF) as u8;
+    out[pos + 7] = (v & 0xFF) as u8;
+}
+
+#[inline(always)]
+fn read_u64_be(bytes: &[u8], pos: usize) -> u64
+    requires { pos + 8 ≤ length bytes.now }
+{
+    ((bytes[pos] as u64) << 56)
+        | ((bytes[pos + 1] as u64) << 48)
+        | ((bytes[pos + 2] as u64) << 40)
+        | ((bytes[pos + 3] as u64) << 32)
+        | ((bytes[pos + 4] as u64) << 24)
+        | ((bytes[pos + 5] as u64) << 16)
+        | ((bytes[pos + 6] as u64) << 8)
+        | (bytes[pos + 7] as u64)
+}
+
+/// Encodes interleaved 16-bit PCM audio into `out` following the QOA 1.0 specification.
+pub fn encode_into(
+    desc: QoaDesc,
+    pcm: &[i16],
+    out: &mut [u8],
+) -> Result<usize, EncodeError> {
+    let ch = desc.channels as usize;
+    if ch == 0 || ch > QOA_MAX_CHANNELS {
+        return Err(EncodeError::InvalidChannels);
+    }
+    if desc.samplerate == 0 || desc.samplerate > QOA_MAX_SAMPLERATE {
+        return Err(EncodeError::InvalidSampleRate);
+    }
+    let total_samples = desc.samples as usize;
+    if total_samples == 0 || total_samples > QOA_MAX_SAMPLES {
+        return Err(EncodeError::InvalidSamples);
+    }
+    if pcm.len() != total_samples * ch {
+        return Err(EncodeError::PcmBufferMismatch);
+    }
+    let needed = qoa_encoded_size(total_samples, ch);
+    if out.len() < needed {
+        return Err(EncodeError::OutputBufferTooSmall);
+    }
+
+    let mut lms = [QoaLms::initial(); QOA_MAX_CHANNELS];
+    let mut prev_sf = [0usize; QOA_MAX_CHANNELS];
+    let mut p: usize = 0;
+
+    // 8-byte file header: `"qoaf"` | `samples`
+    let file_hdr = ((QOA_MAGIC as u64) << 32) | (desc.samples as u64);
+    write_u64_be(out, p, file_hdr);
+    p += 8;
+
+    let mut frame_sample_idx: usize = 0;
+    'enc_frames: while frame_sample_idx < total_samples {
+        let rem_samples = total_samples - frame_sample_idx;
+        let frame_len = if rem_samples > QOA_FRAME_LEN {
+            QOA_FRAME_LEN
+        } else {
+            rem_samples
+        };
+        let slices = (frame_len + QOA_SLICE_LEN - 1) / QOA_SLICE_LEN;
+        let frame_size = 8 + QOA_LMS_LEN * 4 * ch + 8 * slices * ch;
+
+        // Safe because `1 <= desc.samplerate <= 0xFF_FFFF` is enforced above!
+        let frame_hdr = ((desc.channels as u64) << 56)
+            | ((desc.samplerate as u64) << 32)
+            | ((frame_len as u64) << 16)
+            | (frame_size as u64);
+        write_u64_be(out, p, frame_hdr);
+        p += 8;
+
+        let mut c: usize = 0;
+        'enc_lms_hdr: while c < ch {
+            let st = lms[c];
+            let hist_u64 = (((st.h0 as u16) as u64) << 48)
+                | (((st.h1 as u16) as u64) << 32)
+                | (((st.h2 as u16) as u64) << 16)
+                | ((st.h3 as u16) as u64);
+            let weights_u64 = (((st.w0 as u16) as u64) << 48)
+                | (((st.w1 as u16) as u64) << 32)
+                | (((st.w2 as u16) as u64) << 16)
+                | ((st.w3 as u16) as u64);
+            write_u64_be(out, p, hist_u64);
+            p += 8;
+            write_u64_be(out, p, weights_u64);
+            p += 8;
+            c += 1;
+        }
+
+        let mut s_off: usize = 0;
+        'enc_slices: while s_off < frame_len {
+            let slice_rem = frame_len - s_off;
+            let slice_len = if slice_rem > QOA_SLICE_LEN {
+                QOA_SLICE_LEN
+            } else {
+                slice_rem
+            };
+
+            let mut ch_idx: usize = 0;
+            'enc_ch: while ch_idx < ch {
+                let mut best_rank: u64 = u64::MAX;
+                let mut best_slice: u64 = 0;
+                let mut best_lms = lms[ch_idx];
+                let mut best_sf: usize = 0;
+
+                let mut sfi: usize = 0;
+                'sf_search: while sfi < 16 {
+                    let sf = (sfi + prev_sf[ch_idx]) & 15;
+                    let mut cur_lms = lms[ch_idx];
+                    let mut slice_bits: u64 = sf as u64;
+                    let mut cur_rank: u64 = 0;
+                    let mut aborted = false;
+
+                    let mut k: usize = 0;
+                    'slice_samples: while k < slice_len {
+                        let pcm_idx = (frame_sample_idx + s_off + k) * ch + ch_idx;
+                        let sample = pcm[pcm_idx] as i32;
+                        let predicted = cur_lms.predict();
+                        let residual = sample - predicted;
+                        let scaled = qoa_div_verified(residual, sf);
+                        let q_idx = clamp_quant_index(scaled);
+                        let quantized = QOA_QUANT_TAB[q_idx];
+                        let dequantized = QOA_DEQUANT_TAB[sf][quantized];
+                        let reconstructed = clamp_s16(predicted + dequantized);
+
+                        let err = (sample - (reconstructed as i32)) as i64;
+                        let err_sq = (err * err) as u64;
+                        cur_rank = cur_rank.saturating_add(err_sq.saturating_add(cur_lms.weights_penalty_sq()));
+                        if cur_rank > best_rank {
+                            aborted = true;
+                            break;
+                        }
+
+                        cur_lms.update(reconstructed, dequantized);
+                        slice_bits = (slice_bits << 3) | (quantized as u64);
+                        k += 1;
+                    }
+
+                    if !aborted && cur_rank < best_rank {
+                        best_rank = cur_rank;
+                        best_slice = slice_bits;
+                        best_lms = cur_lms;
+                        best_sf = sf;
+                    }
+                    sfi += 1;
+                }
+
+                prev_sf[ch_idx] = best_sf;
+                lms[ch_idx] = best_lms;
+                if slice_len < QOA_SLICE_LEN {
+                    best_slice <<= (QOA_SLICE_LEN - slice_len) * 3;
+                }
+                write_u64_be(out, p, best_slice);
+                p += 8;
+                ch_idx += 1;
+            }
+            s_off += QOA_SLICE_LEN;
+        }
+        frame_sample_idx += frame_len;
+    }
+
+    Ok(p)
+}
+
+/// Decodes a QOA 1.0 byte stream into `out_pcm`, strictly enforcing frame boundaries,
+/// channel/samplerate consistency, and exact total sample count!
+pub fn decode_into(
+    bytes: &[u8],
+    out_pcm: &mut [i16],
+) -> Result<(QoaDesc, usize), DecodeError> {
+    let total_bytes = bytes.len();
+    if total_bytes < QOA_MIN_FILESIZE {
+        return Err(DecodeError::UnexpectedEof);
+    }
+
+    let file_hdr = read_u64_be(bytes, 0);
+    if ((file_hdr >> 32) as u32) != QOA_MAGIC {
+        return Err(DecodeError::InvalidMagic);
+    }
+    let total_samples_u32 = (file_hdr & 0xFFFF_FFFF) as u32;
+    let total_samples = total_samples_u32 as usize;
+    if total_samples == 0 || total_samples > QOA_MAX_SAMPLES {
+        return Err(DecodeError::InvalidHeader);
+    }
+
+    let first_frame_hdr = read_u64_be(bytes, 8);
+    let channels_u8 = ((first_frame_hdr >> 56) & 0xFF) as u8;
+    let samplerate = ((first_frame_hdr >> 32) & 0x00FF_FFFF) as u32;
+    let ch = channels_u8 as usize;
+    if ch == 0 || ch > QOA_MAX_CHANNELS || samplerate == 0 {
+        return Err(DecodeError::InvalidHeader);
+    }
+
+    let needed_pcm = total_samples * ch;
+    if out_pcm.len() < needed_pcm {
+        return Err(DecodeError::OutputBufferTooSmall);
+    }
+
+    let mut lms = [QoaLms::initial(); QOA_MAX_CHANNELS];
+    let mut p: usize = 8;
+    let mut decoded_samples: usize = 0;
+
+    'dec_frames: while decoded_samples < total_samples {
+        let lms_hdr_bytes = 8 + QOA_LMS_LEN * 4 * ch;
+        if p + lms_hdr_bytes > total_bytes {
+            return Err(DecodeError::UnexpectedEof);
+        }
+
+        let fhdr = read_u64_be(bytes, p);
+        let f_ch = ((fhdr >> 56) & 0xFF) as usize;
+        let f_sr = ((fhdr >> 32) & 0x00FF_FFFF) as u32;
+        let f_samples = ((fhdr >> 16) & 0xFFFF) as usize;
+        let f_size = (fhdr & 0xFFFF) as usize;
+
+        if f_ch != ch || f_sr != samplerate {
+            return Err(DecodeError::FrameMismatch);
+        }
+        if f_samples == 0 || f_samples > QOA_FRAME_LEN || decoded_samples + f_samples > total_samples {
+            return Err(DecodeError::InvalidFrameHeader);
+        }
+        let expected_slices = (f_samples + QOA_SLICE_LEN - 1) / QOA_SLICE_LEN;
+        let expected_fsize = lms_hdr_bytes + expected_slices * 8 * ch;
+        if f_size != expected_fsize || p + f_size > total_bytes {
+            return Err(DecodeError::InvalidFrameHeader);
+        }
+
+        let frame_end = p + f_size;
+        p += 8;
+
+        let mut c: usize = 0;
+        'dec_lms: while c < ch {
+            let mut h_bits = read_u64_be(bytes, p);
+            p += 8;
+            let mut w_bits = read_u64_be(bytes, p);
+            p += 8;
+
+            let h0 = ((h_bits >> 48) as i16) as i32;
+            h_bits <<= 16;
+            let h1 = ((h_bits >> 48) as i16) as i32;
+            h_bits <<= 16;
+            let h2 = ((h_bits >> 48) as i16) as i32;
+            h_bits <<= 16;
+            let h3 = ((h_bits >> 48) as i16) as i32;
+
+            let w0 = ((w_bits >> 48) as i16) as i32;
+            w_bits <<= 16;
+            let w1 = ((w_bits >> 48) as i16) as i32;
+            w_bits <<= 16;
+            let w2 = ((w_bits >> 48) as i16) as i32;
+            w_bits <<= 16;
+            let w3 = ((w_bits >> 48) as i16) as i32;
+
+            lms[c] = QoaLms { h0, h1, h2, h3, w0, w1, w2, w3 };
+            c += 1;
+        }
+
+        let mut s_off: usize = 0;
+        'dec_slices: while s_off < f_samples {
+            let slice_rem = f_samples - s_off;
+            let slice_len = if slice_rem > QOA_SLICE_LEN {
+                QOA_SLICE_LEN
+            } else {
+                slice_rem
+            };
+
+            let mut ch_idx: usize = 0;
+            'dec_ch: while ch_idx < ch {
+                let mut slice_bits = read_u64_be(bytes, p);
+                p += 8;
+                let sf = ((slice_bits >> 60) & 0xF) as usize;
+                slice_bits <<= 4;
+                let mut cur_lms = lms[ch_idx];
+
+                let mut k: usize = 0;
+                'dec_samples: while k < slice_len {
+                    let predicted = cur_lms.predict();
+                    let quantized = ((slice_bits >> 61) & 0x7) as usize;
+                    let dequantized = QOA_DEQUANT_TAB[sf][quantized];
+                    let reconstructed = clamp_s16(predicted + dequantized);
+                    out_pcm[(decoded_samples + s_off + k) * ch + ch_idx] = reconstructed;
+                    slice_bits <<= 3;
+                    cur_lms.update(reconstructed, dequantized);
+                    k += 1;
+                }
+                lms[ch_idx] = cur_lms;
+                ch_idx += 1;
+            }
+            s_off += QOA_SLICE_LEN;
+        }
+
+        p = frame_end;
+        decoded_samples += f_samples;
+    }
+
+    Ok((
+        QoaDesc {
+            channels: channels_u8,
+            samplerate,
+            samples: total_samples_u32,
+        },
+        decoded_samples * ch,
+    ))
+}

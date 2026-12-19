@@ -1,0 +1,7 @@
+src/Specs.antt: 48 declaration(s) admitted, 0 rejected, 0 with holes
+src/BitpackProofs.antt: 7 declaration(s) admitted, 0 rejected, 0 with holes
+src/DspProofs.antt: 14 declaration(s) admitted, 0 rejected, 0 with holes
+src/Lib.antt: 0 declaration(s) admitted, 0 rejected, 0 with holes
+src/SafetyProofs.antt: 11 declaration(s) admitted, 0 rejected, 0 with holes
+antt-project.json: library `qoa_rattle_proofs`: 5 module(s), 80 declaration(s) admitted, 0 not, with 47 module(s) of its dependencies (47 elaborated); native code enabled (nat: "native-extensions" in the project file): it answered in the checks of 681 kernel item(s) of this library or of what it reaches
+antt-project.json: 1 library checked together: 5 module(s), 80 declaration(s) admitted, 0 not, in 1.33 s

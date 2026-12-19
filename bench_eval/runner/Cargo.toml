@@ -1,0 +1,9 @@
+[package]
+name = "runner"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+qoa_c_sys = { path = "../qoa_c_sys" }
+qoaudio = { path = "../../third_party/qoaudio", default-features = false }
+qoa_rattle = { package = "qoa-rattle", path = "../.." }

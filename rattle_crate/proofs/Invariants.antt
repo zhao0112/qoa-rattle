@@ -1,0 +1,43 @@
+-- Loop Invariants & Termination Measures (`proofs/Invariants.antt`) for `qoa_rattle`
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use length, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.qoa_rattle.crate.given use decode_into-given, encode_into-given
+
+abbrev pub encode_into {𝓁} : encode_into-given {𝓁, _}
+encode_into = record {
+  enc_frames = λ now.
+      (now.frame_sample_idx ≤ now.total_samples)
+      × (now.p ≤ now.needed)
+      × (now.needed ≤ length now.out.old);
+  enc_frames-measure = λ now. now.total_samples - now.frame_sample_idx;
+  enc_lms_hdr = λ now. (now.c ≤ now.ch) × (now.ch ≤ 8);
+  enc_lms_hdr-measure = λ now. now.ch - now.c;
+  enc_slices = λ now. now.s_off ≤ now.frame_len + 20;
+  enc_slices-measure = λ now. now.frame_len - now.s_off;
+  enc_ch = λ now. (now.ch_idx ≤ now.ch) × (now.ch ≤ 8);
+  enc_ch-measure = λ now. now.ch - now.ch_idx;
+  sf_search = λ now. now.sfi ≤ 16;
+  sf_search-measure = λ now. 16 - now.sfi;
+  slice_samples = λ now. (now.k ≤ now.slice_len) × (now.slice_len ≤ 20);
+  slice_samples-measure = λ now. now.slice_len - now.k;
+}
+
+abbrev pub decode_into {𝓁} : decode_into-given {𝓁, _}
+decode_into = record {
+  dec_frames = λ now.
+      (now.decoded_samples ≤ now.total_samples)
+      × (now.p ≤ now.total_bytes)
+      × (now.needed_pcm ≤ length now.out_pcm.old);
+  dec_frames-measure = λ now. now.total_samples - now.decoded_samples;
+  dec_lms = λ now. (now.c ≤ now.ch) × (now.ch ≤ 8);
+  dec_lms-measure = λ now. now.ch - now.c;
+  dec_slices = λ now. now.s_off ≤ now.f_samples + 20;
+  dec_slices-measure = λ now. now.f_samples - now.s_off;
+  dec_ch = λ now. (now.ch_idx ≤ now.ch) × (now.ch ≤ 8);
+  dec_ch-measure = λ now. now.ch - now.ch_idx;
+  dec_samples = λ now. (now.k ≤ now.slice_len) × (now.slice_len ≤ 20);
+  dec_samples-measure = λ now. now.slice_len - now.k;
+}

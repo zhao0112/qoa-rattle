@@ -1,0 +1,25 @@
+# Environment: Apple M1 Pro | macOS 26.5.2 | cargo 1.100.1 (3acc79c0c 2026-11-05)
+rustc 1.100.1 (20ddd0171 2026-11-25) | Apple clang version 21.0.0 (clang-2100.0.123.102)
+# Command: cargo run --release -p runner  (date: 2026-12-20 00:55)
+
+=== 1. Behaviour differences vs phoboslab/qoa (C) and qoaudio (Rust); see docs/EVALUATION.md ===
+  [Diff 1] qoaudio with channels=1, sample_rate=0x0200AC44 (> 24 bits) writes frame header num_channels = 3 | qoa_rattle: Err(InvalidSampleRate)
+  [Diff 2] Truncated 6000-sample file (frame 1 missing): C qoa_decode returns 5120 samples, qoaudio returns 5120 samples (lenient by design) | qoa_rattle: Err(UnexpectedEof)
+  [Diff 3] Crafted LMS state [-32768,-32768,0,0] (32-bit overflow; UB in C): C decodes -32768, qoaudio decodes -32768 | qoa_rattle (64-bit): +32767
+  [Diff 4] C qoa_encode size arithmetic at samples = 0xFFFFFFFB (arithmetic only, not executed): QOA_MALLOC(8) bytes | qoa_rattle: rejected (samples > QOA_MAX_SAMPLES)
+
+=== 2. Bitstream Reference Parity, Cross-Decode Equivalence & Audio SNR (dB) ===
+  1. Stereo Music 44.1kHz   | C==ours bytes: true  | SNR: C=68.07 dB, qoaudio=68.17 dB, qoa_rattle=68.07 dB
+  2. Mono Speech 48kHz      | C==ours bytes: true  | SNR: C=59.72 dB, qoaudio=59.78 dB, qoa_rattle=59.72 dB
+  3. Acoustic Pluck 48kHz   | C==ours bytes: true  | SNR: C=17.97 dB, qoaudio=17.71 dB, qoa_rattle=17.97 dB
+  4. 5.1 Surround (6ch)     | C==ours bytes: true  | SNR: C=73.18 dB, qoaudio=73.06 dB, qoa_rattle=73.18 dB
+  5. Full-Scale Transient   | C==ours bytes: true  | SNR: C= 8.02 dB, qoaudio= 7.28 dB, qoa_rattle= 8.02 dB
+
+=== 3. Three-Way Throughput Benchmark in MSamples/sec (Total Channel-Samples/s, Best of 5) ===
+Audio Workload            | C qoa Enc |  Rust Enc |   Ours Enc | C qoa Dec |  Rust Dec |   Ours Dec
+---------------------------------------------------------------------------------------------------
+1. Stereo Music 44.1kHz   |    41.9 M |    48.8 M |     45.8 M |   188.5 M |   247.1 M |    372.4 M
+2. Mono Speech 48kHz      |    37.4 M |    38.0 M |     40.3 M |   182.5 M |   130.1 M |    295.7 M
+3. Acoustic Pluck 48kHz   |    29.3 M |    30.7 M |     32.4 M |   190.4 M |   247.6 M |    383.1 M
+4. 5.1 Surround (6ch)     |    42.9 M |    50.2 M |     46.9 M |   191.6 M |   259.9 M |    374.9 M
+5. Full-Scale Transient   |    13.3 M |    10.4 M |     15.2 M |   182.4 M |   131.2 M |    317.3 M
